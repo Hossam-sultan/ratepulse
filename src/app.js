@@ -1,0 +1,391 @@
+'use strict';
+const express = require('express');
+const path = require('node:path');
+const { fail, str, isEmail, toPiastres, fromPiastres, median, percent } = require('./util');
+const { can, verifyPassword, DUMMY_HASH, startSession, sessionUser, endSession, hashPassword } = require('./auth');
+
+const MAX_FAILS = 8;
+const LOCK_MINUTES = 15;
+const COOKIE = 'rp_session';
+
+function parseCookies(header) {
+  const out = {};
+  if (!header) return out;
+  header.split(';').forEach(function (part) {
+    const index = part.indexOf('=');
+    if (index < 0) return;
+    out[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+  });
+  return out;
+}
+
+function createApp(ctx) {
+  const db = ctx.db;
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use(function (req, res, next) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    next();
+  });
+  app.use(express.json({ limit: '200kb' }));
+  app.use(express.static(path.join(__dirname, '..', 'public')));
+
+  app.use(function (req, res, next) {
+    const cookies = parseCookies(req.headers.cookie);
+    req.sessionToken = cookies[COOKIE] || null;
+    req.user = sessionUser(db, req.sessionToken);
+    next();
+  });
+
+  function requireAuth(req, res, next) {
+    if (!req.user) return fail(res, 'unauthorized', {}, 401);
+    next();
+  }
+
+  function requirePermission(permission) {
+    return function (req, res, next) {
+      if (!req.user) return fail(res, 'unauthorized', {}, 401);
+      if (!can(req.user.role, permission)) return fail(res, 'forbidden', { permission: permission }, 403);
+      next();
+    };
+  }
+
+  function userPayload(user) {
+    return {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      lang: user.lang,
+      businessId: user.business_id,
+      businessName: user.business_name,
+      currency: user.currency,
+      permissions: ['read', 'write', 'settings', 'users', 'admin'].filter(function (p) { return can(user.role, p); }),
+    };
+  }
+
+  function setCookie(res, token, expires) {
+    const parts = [
+      COOKIE + '=' + encodeURIComponent(token),
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Expires=' + new Date(expires).toUTCString(),
+    ];
+    if (process.env.NODE_ENV === 'production') parts.push('Secure');
+    res.setHeader('Set-Cookie', parts.join('; '));
+  }
+
+  function clearCookie(res) {
+    res.setHeader('Set-Cookie', COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+  }
+
+  app.post('/api/auth/login', function (req, res) {
+    const identifier = str(req.body && (req.body.email || req.body.identifier), 160).toLowerCase();
+    const password = req.body && typeof req.body.password === 'string' ? req.body.password : '';
+    if (!identifier || !password) return fail(res, 'credentials_required');
+    const row = db.prepare(
+      'SELECT u.*, b.name AS business_name, b.currency, b.tz ' +
+      'FROM users u JOIN businesses b ON b.id = u.business_id WHERE lower(u.email) = ?'
+    ).get(identifier);
+    if (!row) {
+      verifyPassword(password, DUMMY_HASH);
+      return fail(res, 'bad_credentials', {}, 401);
+    }
+    if (!row.active) return fail(res, 'account_disabled', {}, 403);
+    if (row.locked_until && Date.parse(row.locked_until) > Date.now()) {
+      return fail(res, 'account_locked', { minutes: LOCK_MINUTES }, 423);
+    }
+    if (!verifyPassword(password, row.password_hash)) {
+      const fails = row.failed_logins + 1;
+      const locked = fails >= MAX_FAILS ? new Date(Date.now() + LOCK_MINUTES * 60000).toISOString() : null;
+      db.prepare('UPDATE users SET failed_logins = ?, locked_until = ? WHERE id = ?')
+        .run(locked ? 0 : fails, locked, row.id);
+      return fail(res, 'bad_credentials', {}, 401);
+    }
+    db.prepare('UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?').run(row.id);
+    const session = startSession(db, row.id);
+    setCookie(res, session.token, session.expires);
+    res.json({ user: userPayload(row) });
+  });
+
+  app.post('/api/auth/logout', function (req, res) {
+    endSession(db, req.sessionToken);
+    clearCookie(res);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, function (req, res) {
+    res.json({ user: userPayload(req.user) });
+  });
+
+  // Products -----------------------------------------------------------------
+  app.get('/api/products', requireAuth, function (req, res) {
+    const rows = db.prepare(
+      'SELECT p.*, (SELECT COUNT(*) FROM watches w WHERE w.product_id = p.id AND w.active = 1) AS watch_count ' +
+      'FROM products p WHERE p.business_id = ? ORDER BY p.name'
+    ).all(req.user.business_id);
+    res.json({ products: rows.map(shapeProduct) });
+  });
+
+  app.post('/api/products', requirePermission('write'), function (req, res) {
+    const sku = str(req.body && req.body.sku, 60);
+    const name = str(req.body && req.body.name, 160);
+    const nameAr = str(req.body && req.body.name_ar, 160);
+    const cost = toPiastres(req.body && req.body.cost);
+    const price = toPiastres(req.body && req.body.price);
+    if (!sku) return fail(res, 'sku_required', { field: 'sku' });
+    if (!name) return fail(res, 'name_required', { field: 'name' });
+    if (cost === null || cost < 0) return fail(res, 'cost_invalid', { field: 'cost' });
+    if (price === null || price < 0) return fail(res, 'price_invalid', { field: 'price' });
+    if (db.prepare('SELECT 1 FROM products WHERE business_id = ? AND sku = ?').get(req.user.business_id, sku)) {
+      return fail(res, 'sku_taken', { field: 'sku' }, 409);
+    }
+    const info = db.prepare('INSERT INTO products (business_id, sku, name, name_ar, cost, price) VALUES (?,?,?,?,?,?)')
+      .run(req.user.business_id, sku, name, nameAr, cost, price);
+    const row = db.prepare('SELECT * FROM products WHERE id = ?').get(info.lastInsertRowid);
+    res.status(201).json({ product: shapeProduct(row) });
+  });
+
+  app.patch('/api/products/:id', requirePermission('write'), function (req, res) {
+    const row = db.prepare('SELECT * FROM products WHERE id = ? AND business_id = ?')
+      .get(Number(req.params.id), req.user.business_id);
+    if (!row) return fail(res, 'product_not_found', {}, 404);
+    const name = req.body && req.body.name !== undefined ? str(req.body.name, 160) : row.name;
+    const nameAr = req.body && req.body.name_ar !== undefined ? str(req.body.name_ar, 160) : row.name_ar;
+    const cost = req.body && req.body.cost !== undefined ? toPiastres(req.body.cost) : row.cost;
+    const price = req.body && req.body.price !== undefined ? toPiastres(req.body.price) : row.price;
+    if (cost === null || cost < 0) return fail(res, 'cost_invalid', { field: 'cost' });
+    if (price === null || price < 0) return fail(res, 'price_invalid', { field: 'price' });
+    db.prepare('UPDATE products SET name = ?, name_ar = ?, cost = ?, price = ? WHERE id = ?')
+      .run(name, nameAr, cost, price, row.id);
+    res.json({ product: shapeProduct(db.prepare('SELECT * FROM products WHERE id = ?').get(row.id)) });
+  });
+
+  // Competitors --------------------------------------------------------------
+  app.get('/api/competitors', requireAuth, function (req, res) {
+    const rows = db.prepare('SELECT * FROM competitors WHERE business_id = ? ORDER BY name').all(req.user.business_id);
+    res.json({ competitors: rows });
+  });
+
+  app.post('/api/competitors', requirePermission('write'), function (req, res) {
+    const name = str(req.body && req.body.name, 120);
+    const site = str(req.body && req.body.site, 200);
+    if (!name) return fail(res, 'name_required', { field: 'name' });
+    const info = db.prepare('INSERT INTO competitors (business_id, name, site) VALUES (?,?,?)')
+      .run(req.user.business_id, name, site);
+    res.status(201).json({ competitor: db.prepare('SELECT * FROM competitors WHERE id = ?').get(info.lastInsertRowid) });
+  });
+
+  // Watches ------------------------------------------------------------------
+  app.get('/api/watches', requireAuth, function (req, res) {
+    const rows = db.prepare(
+      'SELECT w.*, p.name AS product_name, p.name_ar AS product_name_ar, p.price AS our_price, p.cost AS our_cost, ' +
+      'c.name AS competitor_name FROM watches w ' +
+      'JOIN products p ON p.id = w.product_id JOIN competitors c ON c.id = w.competitor_id ' +
+      'WHERE w.business_id = ? ORDER BY p.name, c.name'
+    ).all(req.user.business_id);
+    res.json({ watches: rows.map(shapeWatch) });
+  });
+
+  app.post('/api/watches', requirePermission('write'), function (req, res) {
+    const productId = Number(req.body && req.body.product_id);
+    const competitorId = Number(req.body && req.body.competitor_id);
+    const url = str(req.body && req.body.url, 400);
+    const product = db.prepare('SELECT id FROM products WHERE id = ? AND business_id = ?').get(productId, req.user.business_id);
+    if (!product) return fail(res, 'product_not_found', {}, 404);
+    const competitor = db.prepare('SELECT id FROM competitors WHERE id = ? AND business_id = ?').get(competitorId, req.user.business_id);
+    if (!competitor) return fail(res, 'competitor_not_found', {}, 404);
+    const existing = db.prepare('SELECT * FROM watches WHERE product_id = ? AND competitor_id = ?').get(productId, competitorId);
+    if (existing) return fail(res, 'watch_exists', {}, 409);
+    const info = db.prepare('INSERT INTO watches (business_id, product_id, competitor_id, url) VALUES (?,?,?,?)')
+      .run(req.user.business_id, productId, competitorId, url);
+    res.status(201).json({ watch: { id: info.lastInsertRowid } });
+  });
+
+  // A capture records what a competitor is charging right now. Every capture is kept, and a change
+  // against the last capture raises an alert with the old price, the new price and the size of the move.
+  app.post('/api/watches/:id/capture', requirePermission('write'), function (req, res) {
+    const watch = db.prepare('SELECT * FROM watches WHERE id = ? AND business_id = ?')
+      .get(Number(req.params.id), req.user.business_id);
+    if (!watch) return fail(res, 'watch_not_found', {}, 404);
+    const price = toPiastres(req.body && req.body.price);
+    const status = str(req.body && req.body.status, 20) || 'ok';
+    if (price === null && status !== 'out_of_stock') return fail(res, 'price_invalid', { field: 'price' });
+    const source = str(req.body && req.body.source, 20) || 'manual';
+    const capturedAt = new Date().toISOString();
+    const created = db.transaction(function () {
+      let alert = null;
+      if (price !== null) {
+        db.prepare('INSERT INTO price_history (business_id, watch_id, price, status, source, captured_at) VALUES (?,?,?,?,?,?)')
+          .run(req.user.business_id, watch.id, price, status, source, capturedAt);
+        if (watch.last_price !== null && watch.last_price !== price) {
+          const info = db.prepare('INSERT INTO alerts (business_id, kind, severity, watch_id, params, created_at) VALUES (?,?,?,?,?,?)')
+            .run(req.user.business_id, 'price_change', price < watch.last_price ? 'urgent' : 'info', watch.id,
+              JSON.stringify({ from: watch.last_price, to: price, delta: price - watch.last_price }), capturedAt);
+          alert = { id: info.lastInsertRowid, kind: 'price_change', from: watch.last_price, to: price };
+        }
+      } else if (watch.last_status !== 'out_of_stock') {
+        db.prepare('INSERT INTO alerts (business_id, kind, severity, watch_id, params, created_at) VALUES (?,?,?,?,?,?)')
+          .run(req.user.business_id, 'out_of_stock', 'urgent', watch.id, '{}', capturedAt);
+      }
+      db.prepare('UPDATE watches SET last_price = COALESCE(?, last_price), last_seen_at = ?, last_status = ? WHERE id = ?')
+        .run(price, capturedAt, status, watch.id);
+      return alert;
+    })();
+    res.json({ captured: { price: fromPiastres(price), status: status, at: capturedAt }, alert: created });
+  });
+
+  app.get('/api/watches/:id/history', requireAuth, function (req, res) {
+    const watch = db.prepare('SELECT id FROM watches WHERE id = ? AND business_id = ?')
+      .get(Number(req.params.id), req.user.business_id);
+    if (!watch) return fail(res, 'watch_not_found', {}, 404);
+    const rows = db.prepare('SELECT price, status, source, captured_at FROM price_history WHERE watch_id = ? ORDER BY captured_at DESC LIMIT 200')
+      .all(watch.id);
+    res.json({ history: rows.map(function (r) {
+      return { price: fromPiastres(r.price), status: r.status, source: r.source, at: r.captured_at };
+    }) });
+  });
+
+  // Dashboard ----------------------------------------------------------------
+  app.get('/api/dashboard', requireAuth, function (req, res) {
+    const rows = db.prepare(
+      'SELECT w.id, w.last_price, w.last_seen_at, w.last_status, p.name AS product_name, p.price AS our_price, ' +
+      'p.cost AS our_cost, c.name AS competitor_name FROM watches w ' +
+      'JOIN products p ON p.id = w.product_id JOIN competitors c ON c.id = w.competitor_id ' +
+      'WHERE w.business_id = ? AND w.active = 1'
+    ).all(req.user.business_id);
+
+    const byProduct = new Map();
+    rows.forEach(function (row) {
+      if (!byProduct.has(row.product_name)) {
+        byProduct.set(row.product_name, { name: row.product_name, ourPrice: row.our_price, cost: row.our_cost, rivalPrices: [] });
+      }
+      if (row.last_price !== null) byProduct.get(row.product_name).rivalPrices.push(row.last_price);
+    });
+
+    let below = 0;
+    let above = 0;
+    let outOfStock = 0;
+    const positions = [];
+    byProduct.forEach(function (item) {
+      const marketMedian = median(item.rivalPrices);
+      if (marketMedian === null) return;
+      const difference = item.ourPrice - marketMedian;
+      if (difference < 0) below += 1;
+      else if (difference > 0) above += 1;
+      positions.push({
+        product: item.name,
+        ourPrice: fromPiastres(item.ourPrice),
+        marketMedian: fromPiastres(marketMedian),
+        difference: fromPiastres(difference),
+        margin: fromPiastres(item.ourPrice - item.cost),
+        marginPercent: percent(item.ourPrice - item.cost, item.ourPrice),
+        undercutPercent: percent(-difference, marketMedian),
+      });
+    });
+    rows.forEach(function (row) { if (row.last_status === 'out_of_stock') outOfStock += 1; });
+
+    const alerts = db.prepare(
+      'SELECT a.*, p.name AS product_name, c.name AS competitor_name FROM alerts a ' +
+      'LEFT JOIN watches w ON w.id = a.watch_id ' +
+      'LEFT JOIN products p ON p.id = w.product_id LEFT JOIN competitors c ON c.id = w.competitor_id ' +
+      'WHERE a.business_id = ? AND a.read_at IS NULL ORDER BY a.created_at DESC LIMIT 20'
+    ).all(req.user.business_id);
+
+    res.json({
+      summary: {
+        products: byProduct.size,
+        watches: rows.length,
+        cheaperThanMarket: below,
+        dearerThanMarket: above,
+        outOfStock: outOfStock,
+        unreadAlerts: alerts.length,
+      },
+      positions: positions.sort(function (a, b) { return b.difference - a.difference; }),
+      alerts: alerts.map(function (a) {
+        return {
+          id: a.id, kind: a.kind, severity: a.severity, params: JSON.parse(a.params), at: a.created_at,
+          product: a.product_name, competitor: a.competitor_name,
+        };
+      }),
+    });
+  });
+
+  app.get('/api/alerts', requireAuth, function (req, res) {
+    const rows = db.prepare(
+      'SELECT a.*, p.name AS product_name, c.name AS competitor_name FROM alerts a ' +
+      'LEFT JOIN watches w ON w.id = a.watch_id ' +
+      'LEFT JOIN products p ON p.id = w.product_id LEFT JOIN competitors c ON c.id = w.competitor_id ' +
+      'WHERE a.business_id = ? ORDER BY a.created_at DESC LIMIT 100'
+    ).all(req.user.business_id);
+    res.json({ alerts: rows.map(function (a) {
+      return { id: a.id, kind: a.kind, severity: a.severity, params: JSON.parse(a.params), at: a.created_at, read: !!a.read_at, product: a.product_name, competitor: a.competitor_name };
+    }) });
+  });
+
+  app.post('/api/alerts/:id/read', requirePermission('write'), function (req, res) {
+    const row = db.prepare('SELECT id FROM alerts WHERE id = ? AND business_id = ?')
+      .get(Number(req.params.id), req.user.business_id);
+    if (!row) return fail(res, 'alert_not_found', {}, 404);
+    db.prepare("UPDATE alerts SET read_at = datetime('now') WHERE id = ?").run(row.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/users', requirePermission('users'), function (req, res) {
+    const name = str(req.body && req.body.name, 120);
+    const email = str(req.body && req.body.email, 160).toLowerCase();
+    const password = req.body && typeof req.body.password === 'string' ? req.body.password : '';
+    const role = str(req.body && req.body.role, 20) || 'viewer';
+    if (!name) return fail(res, 'name_required', { field: 'name' });
+    if (!isEmail(email)) return fail(res, 'email_invalid', { field: 'email' });
+    if (password.length < 8) return fail(res, 'password_too_short', { field: 'password' });
+    if (!['owner', 'manager', 'viewer'].includes(role)) return fail(res, 'role_invalid', { field: 'role' });
+    if (db.prepare('SELECT 1 FROM users WHERE lower(email) = ?').get(email)) return fail(res, 'email_taken', { field: 'email' }, 409);
+    const info = db.prepare('INSERT INTO users (business_id, name, email, password_hash, role) VALUES (?,?,?,?,?)')
+      .run(req.user.business_id, name, email, hashPassword(password), role);
+    res.status(201).json({ user: { id: info.lastInsertRowid, name: name, email: email, role: role } });
+  });
+
+  app.get('/api/health', function (req, res) {
+    res.json({ ok: true, version: ctx.version || '0.1.0' });
+  });
+
+  return app;
+}
+
+function shapeProduct(row) {
+  return {
+    id: row.id,
+    sku: row.sku,
+    name: row.name,
+    nameAr: row.name_ar,
+    cost: fromPiastres(row.cost),
+    price: fromPiastres(row.price),
+    margin: fromPiastres(row.price - row.cost),
+    watchCount: row.watch_count === undefined ? undefined : row.watch_count,
+  };
+}
+
+function shapeWatch(row) {
+  return {
+    id: row.id,
+    productId: row.product_id,
+    productName: row.product_name,
+    productNameAr: row.product_name_ar,
+    competitorId: row.competitor_id,
+    competitorName: row.competitor_name,
+    ourPrice: fromPiastres(row.our_price),
+    ourCost: fromPiastres(row.our_cost),
+    lastPrice: fromPiastres(row.last_price),
+    lastSeenAt: row.last_seen_at,
+    status: row.last_status,
+    url: row.url,
+  };
+}
+
+module.exports = { createApp, shapeProduct, shapeWatch };
