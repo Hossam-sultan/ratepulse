@@ -28,15 +28,24 @@ function esc(value) {
 function money(value) {
   if (value === null || value === undefined) return '—';
   const amount = Number(value);
-  const text = amount.toLocaleString(state.lang === 'ar' ? 'ar-EG' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  // Western digits and a dot decimal in both languages: the prices sit in a column next to dates and
+  // counts that are already written that way, and the Arabic-Indic form is wider and clips the column.
+  const text = Number.isFinite(amount)
+    ? amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : '—';
   // Kept left to right inside the line so a minus sign and the currency do not swap sides in Arabic.
   return '<bdi dir="ltr">' + esc(text) + '</bdi> ' + esc(t('currency'));
 }
 
+// dd/mm/yyyy in both languages. ICU's ar-EG short pattern puts the month first, which reads as a US date
+// inside an Arabic screen, and the isolate keeps the time after the date in a right-to-left line.
 function when(iso) {
   if (!iso) return t('never');
   const date = new Date(iso);
-  return date.toLocaleString(state.lang === 'ar' ? 'ar-EG' : 'en-GB', { dateStyle: 'short', timeStyle: 'short' });
+  if (isNaN(date.getTime())) return t('never');
+  function pad(n) { return String(n).padStart(2, '0'); }
+  return '\u2066' + pad(date.getDate()) + '/' + pad(date.getMonth() + 1) + '/' + date.getFullYear() +
+    ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + '\u2069';
 }
 
 async function api(path, options) {
