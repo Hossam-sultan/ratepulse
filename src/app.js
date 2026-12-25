@@ -351,6 +351,46 @@ function createApp(ctx) {
     res.status(201).json({ user: { id: info.lastInsertRowid, name: name, email: email, role: role } });
   });
 
+  // Settings and people -------------------------------------------------------
+  app.patch('/api/settings', requirePermission('settings'), function (req, res) {
+    const name = req.body && req.body.name !== undefined ? str(req.body.name, 120) : req.user.business_name;
+    const lang = req.body && req.body.lang !== undefined ? str(req.body.lang, 2) : req.user.lang;
+    const checkHours = req.body && req.body.check_hours !== undefined ? Number(req.body.check_hours) : undefined;
+    if (!name) return fail(res, 'name_required', { field: 'name' });
+    if (!['ar', 'en'].includes(lang)) return fail(res, 'lang_invalid', { field: 'lang' });
+    if (checkHours !== undefined && (!Number.isInteger(checkHours) || checkHours < 1 || checkHours > 168)) {
+      return fail(res, 'check_hours_invalid', { field: 'check_hours' });
+    }
+    db.prepare('UPDATE businesses SET name = ?, lang = ?, check_hours = COALESCE(?, check_hours) WHERE id = ?')
+      .run(name, lang, checkHours === undefined ? null : checkHours, req.user.business_id);
+    const row = db.prepare('SELECT * FROM businesses WHERE id = ?').get(req.user.business_id);
+    res.json({ settings: { name: row.name, lang: row.lang, checkHours: row.check_hours, currency: row.currency } });
+  });
+
+  app.get('/api/users', requirePermission('users'), function (req, res) {
+    const rows = db.prepare('SELECT id, name, email, role, active, lang, created_at FROM users WHERE business_id = ? ORDER BY id')
+      .all(req.user.business_id);
+    res.json({ users: rows.map(function (row) {
+      return { id: row.id, name: row.name, email: row.email, role: row.role, active: !!row.active, lang: row.lang, createdAt: row.created_at };
+    }) });
+  });
+
+  app.patch('/api/users/:id', requirePermission('users'), function (req, res) {
+    const row = db.prepare('SELECT * FROM users WHERE id = ? AND business_id = ?')
+      .get(Number(req.params.id), req.user.business_id);
+    if (!row) return fail(res, 'user_not_found', {}, 404);
+    const role = req.body && req.body.role !== undefined ? str(req.body.role, 20) : row.role;
+    const active = req.body && req.body.active !== undefined ? (req.body.active ? 1 : 0) : row.active;
+    if (!['owner', 'manager', 'viewer'].includes(role)) return fail(res, 'role_invalid', { field: 'role' });
+    // A shop must keep one active owner, or nobody could reach the settings again.
+    if (row.role === 'owner' && (role !== 'owner' || !active)) {
+      const owners = db.prepare("SELECT COUNT(*) AS count FROM users WHERE business_id = ? AND role = 'owner' AND active = 1").get(req.user.business_id).count;
+      if (owners <= 1) return fail(res, 'last_owner', {}, 409);
+    }
+    db.prepare('UPDATE users SET role = ?, active = ? WHERE id = ?').run(role, active, row.id);
+    res.json({ user: { id: row.id, role: role, active: !!active } });
+  });
+
   app.get('/api/health', function (req, res) {
     res.json({ ok: true, version: ctx.version || '0.1.0' });
   });

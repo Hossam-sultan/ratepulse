@@ -3,7 +3,7 @@
 Run with `npm test`. The suite is `node:test`, no external runner, and every case starts from its own
 in-memory shop on its own port, so no case can leak state into another.
 
-Current state: **28 cases, all passing.**
+Current state: **36 cases, all passing.**
 
 ## What the suite is protecting
 
@@ -53,9 +53,20 @@ Current state: **28 cases, all passing.**
 27. Marking an alert read takes it off the dashboard count but keeps it in the list.
 28. One shop cannot capture against another shop's watch.
 
+## Settings, people and history (`tests/settings-users.test.js`)
+
+29. An owner changes the shop name, language and check interval, and they are stored.
+30. A zero check interval and an unknown language are refused with a field name.
+31. A manager cannot reach settings or the user list.
+32. An owner adds a user who can sign in with the role given, and that viewer cannot write.
+33. The same email cannot be added twice.
+34. A role can be changed, and the last owner cannot be demoted or disabled.
+35. One shop cannot change another shop's user.
+36. The history endpoint answers with the stored captures newest first.
+
 ## Not covered yet
 
-- The browser front end (added with the UI, same suite style, driven through the API it calls).
+- The browser front end is exercised by `scripts/screenshots.js`, which drives the real screens against a seeded shop and fails on a page error. A full browser test suite is still to come.
 - A scheduled checker that fetches competitor pages: the capture endpoint is the seam it will use, and
   it is tested directly.
 - Backup and restore as a script: the README describes the manual route, and a script will get its own case.

@@ -289,7 +289,8 @@ function watchesScreen() {
             '<td>' + money(watch.ourPrice) + '</td>' +
             '<td>' + money(watch.lastPrice) + '</td>' +
             '<td class="text-xs text-slate-400">' + esc(when(watch.lastSeenAt)) + '</td>' +
-            '<td>' + (can('write') ? '<button class="btn-ghost" data-capture="' + esc(watch.id) + '">' + esc(t('capture')) + '</button>' : '') + '</td>' +
+            '<td class="flex gap-2">' + '<button class="btn-ghost" data-history="' + esc(watch.id) + '">' + esc(t('history')) + '</button>' +
+            (can('write') ? '<button class="btn-ghost" data-capture="' + esc(watch.id) + '">' + esc(t('capture')) + '</button>' : '') + '</td>' +
             '</tr>';
         }).join('') + '</tbody></table>'
       : '<div class="card-pad text-sm text-slate-500">' + esc(t('noWatches')) + '</div>') +
@@ -298,8 +299,43 @@ function watchesScreen() {
     '<div class="col-span-3 text-sm font-semibold" id="capture-title"></div>' +
     '<div><label class="label">' + esc(t('price')) + '</label><input class="input" name="price" inputmode="decimal" /></div>' +
     '<div class="flex items-end gap-2"><button class="btn-primary" type="submit">' + esc(t('save')) + '</button></div>' +
-    '</form>'
+    '</form>' +
+    '<div id="history-panel" class="card mt-4 hidden"></div>'
   );
+}
+
+function sparkline(points) {
+  if (!points.length) return '';
+  const width = 720;
+  const height = 140;
+  const prices = points.map(function (point) { return point.price; });
+  const min = Math.min.apply(null, prices);
+  const max = Math.max.apply(null, prices);
+  const span = max - min || 1;
+  const step = points.length > 1 ? width / (points.length - 1) : width;
+  const path = points.map(function (point, index) {
+    const x = Math.round(index * step);
+    const y = Math.round(height - ((point.price - min) / span) * (height - 20) - 10);
+    return (index === 0 ? 'M' : 'L') + x + ' ' + y;
+  }).join(' ');
+  return '<svg viewBox="0 0 ' + width + ' ' + height + '" class="w-full h-36" preserveAspectRatio="none">' +
+    '<path d="' + path + '" fill="none" stroke="#0f766e" stroke-width="2" /></svg>' +
+    '<div class="flex justify-between text-xs text-slate-400"><span>' + money(min) + '</span><span>' + money(max) + '</span></div>';
+}
+
+function historyPanel(points) {
+  const ordered = points.slice().reverse();
+  const shown = points.slice(0, 12);
+  return '<div class="card-pad border-b border-slate-200 flex items-center justify-between"><h2 class="font-semibold">' + esc(t('priceOverTime')) + '</h2>' +
+    '<button class="btn-ghost" id="history-close">' + esc(t('close')) + '</button></div>' +
+    '<div class="card-pad">' + sparkline(ordered) + '</div>' +
+    '<table class="table"><thead><tr><th>' + esc(t('price')) + '</th><th>' + esc(t('status')) + '</th><th>' + esc(t('lastSeen')) + '</th></tr></thead><tbody>' +
+    shown.map(function (point) {
+      return '<tr><td>' + money(point.price) + '</td><td class="text-slate-500">' + esc(point.source) + '</td><td class="text-xs text-slate-400">' + esc(when(point.at)) + '</td></tr>';
+    }).join('') + '</tbody></table>' +
+    (points.length > shown.length
+      ? '<div class="card-pad text-xs text-slate-500">' + esc(points.length) + ' / ' + esc(shown.length) + '</div>'
+      : '');
 }
 
 function alertsScreen() {
@@ -327,13 +363,50 @@ function alertsScreen() {
 }
 
 function settingsScreen() {
+  const users = (state.data.users && state.data.users.users) || [];
   return (
     '<h1 class="mb-4 text-xl font-bold">' + esc(t('settings')) + '</h1>' +
+    (can('settings')
+      ? '<form id="settings-form" class="card card-pad mb-6 grid grid-cols-3 gap-3">' +
+        '<div><label class="label">' + esc(t('shopName')) + '</label><input class="input" name="name" value="' + esc(state.user.businessName) + '" /></div>' +
+        '<div><label class="label">' + esc(t('language')) + '</label><select class="input" name="lang">' +
+        '<option value="ar"' + (state.user.lang === 'ar' ? ' selected' : '') + '>العربية</option>' +
+        '<option value="en"' + (state.user.lang === 'en' ? ' selected' : '') + '>English</option></select></div>' +
+        '<div><label class="label">' + esc(t('checkHours')) + '</label><input class="input" name="check_hours" inputmode="numeric" value="24" /></div>' +
+        '<div class="col-span-3"><button class="btn-primary" type="submit">' + esc(t('save')) + '</button></div>' +
+        '</form>'
+      : '') +
+    (can('users')
+      ? '<div class="card mb-6"><div class="card-pad border-b border-slate-200 flex items-center justify-between">' +
+        '<h2 class="font-semibold">' + esc(t('users')) + '</h2>' +
+        '<button class="btn-primary" data-go="#/settings/new">' + esc(t('addUser')) + '</button></div>' +
+        (state.data.showUserForm
+          ? '<form id="user-form" class="card-pad grid grid-cols-4 gap-3 border-b border-slate-100">' +
+            '<div><label class="label">' + esc(t('name')) + '</label><input class="input" name="name" required /></div>' +
+            '<div><label class="label">' + esc(t('email')) + '</label><input class="input" name="email" type="email" required /></div>' +
+            '<div><label class="label">' + esc(t('password')) + '</label><input class="input" name="password" type="password" required /></div>' +
+            '<div><label class="label">' + esc(t('role')) + '</label><select class="input" name="role">' +
+            '<option value="viewer">' + esc(t('viewer')) + '</option>' +
+            '<option value="manager">' + esc(t('manager')) + '</option>' +
+            '<option value="owner">' + esc(t('owner')) + '</option></select></div>' +
+            '<div class="col-span-4 flex gap-2"><button class="btn-primary" type="submit">' + esc(t('save')) + '</button>' +
+            '<button class="btn-ghost" type="button" data-go="#/settings">' + esc(t('cancel')) + '</button></div>' +
+            '</form>'
+          : '') +
+        '<table class="table"><thead><tr><th>' + esc(t('name')) + '</th><th>' + esc(t('email')) + '</th><th>' + esc(t('role')) + '</th><th>' + esc(t('active')) + '</th></tr></thead><tbody>' +
+        users.map(function (user) {
+          return '<tr><td class="font-medium">' + esc(user.name) + '</td><td class="text-slate-500">' + esc(user.email) + '</td>' +
+            '<td><select class="input" data-role="' + esc(user.id) + '">' +
+            ['owner', 'manager', 'viewer'].map(function (role) {
+              return '<option value="' + role + '"' + (user.role === role ? ' selected' : '') + '>' + esc(t(role)) + '</option>';
+            }).join('') + '</select></td>' +
+            '<td><input type="checkbox" data-active="' + esc(user.id) + '"' + (user.active ? ' checked' : '') + ' /></td></tr>';
+        }).join('') + '</tbody></table></div>'
+      : '') +
     '<div class="card card-pad space-y-2 text-sm">' +
-    '<div><span class="text-slate-500">' + esc(t('name')) + ': </span>' + esc(state.user.businessName) + '</div>' +
     '<div><span class="text-slate-500">' + esc(t('email')) + ': </span>' + esc(state.user.email) + '</div>' +
     '<div><span class="text-slate-500">' + esc(t('currency')) + ': </span>' + esc(state.user.currency) + '</div>' +
-    '<div><span class="text-slate-500">' + esc(t('status')) + ': </span>' + esc(state.user.role) + '</div>' +
+    '<div><span class="text-slate-500">' + esc(t('status')) + ': </span>' + esc(t(state.user.role)) + '</div>' +
     '</div>'
   );
 }
@@ -355,11 +428,12 @@ function render() {
   else if (state.route === '#/competitors' || state.route === '#/competitors/new') screen = competitorsScreen;
   else if (state.route === '#/watches' || state.route === '#/watches/new') screen = watchesScreen;
   else if (state.route === '#/alerts') screen = alertsScreen;
-  else if (state.route === '#/settings') screen = settingsScreen;
+  else if (state.route === '#/settings' || state.route === '#/settings/new') screen = settingsScreen;
 
   state.data.showProductForm = state.route === '#/products/new';
   state.data.showCompetitorForm = state.route === '#/competitors/new';
   state.data.showWatchForm = state.route === '#/watches/new';
+  state.data.showUserForm = state.route === '#/settings/new';
 
   app.innerHTML = shell(screen());
   bindShell();
@@ -467,6 +541,66 @@ function bindScreen() {
     } catch (error) { toast(t('failed') + ': ' + error.code); }
   });
 
+  document.querySelectorAll('[data-history]').forEach(function (button) {
+    button.addEventListener('click', async function () {
+      try {
+        const result = await api('/watches/' + button.getAttribute('data-history') + '/history');
+        const panel = document.getElementById('history-panel');
+        panel.innerHTML = historyPanel(result.history);
+        panel.classList.remove('hidden');
+        const close = document.getElementById('history-close');
+        if (close) close.addEventListener('click', function () { panel.classList.add('hidden'); });
+      } catch (error) { toast(t('failed') + ': ' + error.code); }
+    });
+  });
+
+  const settingsForm = document.getElementById('settings-form');
+  if (settingsForm) settingsForm.addEventListener('submit', async function (event) {
+    event.preventDefault();
+    const form = new FormData(settingsForm);
+    try {
+      const result = await api('/settings', { method: 'PATCH', body: { name: form.get('name'), lang: form.get('lang'), check_hours: Number(form.get('check_hours')) } });
+      state.user.businessName = result.settings.name;
+      state.user.lang = result.settings.lang;
+      toast(t('saved'));
+      render();
+    } catch (error) { toast(t('failed') + ': ' + error.code); }
+  });
+
+  const userForm = document.getElementById('user-form');
+  if (userForm) userForm.addEventListener('submit', async function (event) {
+    event.preventDefault();
+    const form = new FormData(userForm);
+    try {
+      await api('/users', { method: 'POST', body: { name: form.get('name'), email: form.get('email'), password: form.get('password'), role: form.get('role') } });
+      toast(t('saved'));
+      await loadAll();
+      go('#/settings');
+    } catch (error) { toast(t('failed') + ': ' + error.code); }
+  });
+
+  document.querySelectorAll('[data-role]').forEach(function (select) {
+    select.addEventListener('change', async function () {
+      try {
+        await api('/users/' + select.getAttribute('data-role'), { method: 'PATCH', body: { role: select.value } });
+        toast(t('saved'));
+        await loadAll();
+        render();
+      } catch (error) { toast(error.code === 'last_owner' ? t('lastOwner') : t('failed') + ': ' + error.code); await loadAll(); render(); }
+    });
+  });
+
+  document.querySelectorAll('[data-active]').forEach(function (box) {
+    box.addEventListener('change', async function () {
+      try {
+        await api('/users/' + box.getAttribute('data-active'), { method: 'PATCH', body: { active: box.checked } });
+        toast(t('saved'));
+        await loadAll();
+        render();
+      } catch (error) { toast(error.code === 'last_owner' ? t('lastOwner') : t('failed') + ': ' + error.code); await loadAll(); render(); }
+    });
+  });
+
   document.querySelectorAll('[data-read]').forEach(function (button) {
     button.addEventListener('click', async function () {
       try {
@@ -487,6 +621,9 @@ async function loadAll() {
   state.data.competitors = competitors;
   state.data.watches = watches;
   state.data.alerts = alerts;
+  if (can('users')) {
+    try { state.data.users = await api('/users'); } catch (error) { state.data.users = { users: [] }; }
+  }
 }
 
 function bindLogin() {

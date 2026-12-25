@@ -47,6 +47,16 @@ async function main() {
   await page.waitForTimeout(400);
   await page.screenshot({ path: path.join(OUT, '04-alerts-ar.png'), fullPage: true });
 
+  await page.click('a[href="#/settings"]');
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: path.join(OUT, '07-settings-ar.png'), fullPage: true });
+
+  await page.click('a[href="#/watches"]');
+  await page.waitForTimeout(400);
+  await page.click('[data-history]');
+  await page.waitForTimeout(700);
+  await page.screenshot({ path: path.join(OUT, '08-history-ar.png'), fullPage: true });
+
   await page.click('#lang-toggle');
   await page.waitForTimeout(500);
   await page.screenshot({ path: path.join(OUT, '05-alerts-en.png'), fullPage: true });
