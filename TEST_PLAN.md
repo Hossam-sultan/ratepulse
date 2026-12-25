@@ -3,7 +3,7 @@
 Run with `npm test`. The suite is `node:test`, no external runner, and every case starts from its own
 in-memory shop on its own port, so no case can leak state into another.
 
-Current state: **36 cases, all passing.**
+Current state: **51 cases, all passing.**
 
 ## What the suite is protecting
 
@@ -64,9 +64,27 @@ Current state: **36 cases, all passing.**
 35. One shop cannot change another shop's user.
 36. The history endpoint answers with the stored captures newest first.
 
+## The checker and CSV export (`tests/checker-csv.test.js`)
+
+37. A price is read from JSON-LD first, including a thousands separator.
+38. A price is read from a meta tag when there is no structured data.
+39. A visible price with a currency marker and a thousands separator is read, in both orders.
+40. A page with no price at all returns nothing rather than a guess.
+41. Out of stock is recognised in English and Arabic, and "in stock" is not mistaken for it.
+42. A check pass reads the page and stores the capture with source `checker`.
+43. A second pass with a lower price raises one alert.
+44. An unreadable page is marked unreadable, and no price is stored for it.
+45. A page that cannot be reached is marked unreachable.
+46. A sold-out page raises one out-of-stock alert, not one per pass.
+47. The pass only touches watches that have a URL, and only this shop's watches.
+48. The manual check endpoint reports what it did.
+49. CSV export carries the header and the stored rows.
+50. A CSV field with a comma is quoted so the file stays valid.
+51. The CSV of another shop's watch answers 404.
+
 ## Not covered yet
 
 - The browser front end is exercised by `scripts/screenshots.js`, which drives the real screens against a seeded shop and fails on a page error. A full browser test suite is still to come.
-- A scheduled checker that fetches competitor pages: the capture endpoint is the seam it will use, and
-  it is tested directly.
+- A checker against real third-party shops: the tests use a stubbed fetch, and the seeded demo checks
+  the app's own sample pages, so a page that resists a plain fetch is still to be tried for real.
 - Backup and restore as a script: the README describes the manual route, and a script will get its own case.

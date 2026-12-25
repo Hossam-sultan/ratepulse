@@ -50,8 +50,9 @@ function seed(db) {
       const product = PRODUCTS[productIndex];
       competitorIds.forEach(function (competitorId, competitorIndex) {
         if ((productIndex + competitorIndex) % 5 === 4) return;
+        // The sample competitor pages are served by this app, so "check now" really fetches a page.
         const watch = db.prepare('INSERT INTO watches (business_id, product_id, competitor_id, url) VALUES (?,?,?,?)')
-          .run(business, productId, competitorId, 'https://' + COMPETITORS[competitorIndex].site + '/p/' + product.sku.toLowerCase())
+          .run(business, productId, competitorId, '/demo/' + COMPETITORS[competitorIndex].site + '/' + product.sku)
           .lastInsertRowid;
         // Rivals sit inside a believable band around our own price: never more than 20% either way,
         // and a move never jumps more than 2% in a day.

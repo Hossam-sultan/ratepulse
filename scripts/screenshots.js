@@ -20,6 +20,8 @@ async function main() {
   const server = app.listen(0);
   await new Promise(function (resolve) { server.once('listening', resolve); });
   const base = 'http://127.0.0.1:' + server.address().port;
+  // The checker resolves the sample pages against this port, so the seeded watch URLs work here too.
+  process.env.PORT = String(server.address().port);
 
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -42,6 +44,13 @@ async function main() {
   await page.click('a[href="#/watches"]');
   await page.waitForTimeout(400);
   await page.screenshot({ path: path.join(OUT, '03-watches-ar.png'), fullPage: true });
+
+  await page.click('#check-now');
+  await page.waitForTimeout(2500);
+  await page.screenshot({ path: path.join(OUT, '09-after-check-ar.png'), fullPage: true });
+  await page.click('a[href="#/dashboard"]');
+  await page.waitForTimeout(600);
+  await page.screenshot({ path: path.join(OUT, '10-dashboard-after-check-ar.png'), fullPage: true });
 
   await page.click('a[href="#/alerts"]');
   await page.waitForTimeout(400);

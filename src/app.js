@@ -3,6 +3,8 @@ const express = require('express');
 const path = require('node:path');
 const { fail, str, isEmail, toPiastres, fromPiastres, median, percent } = require('./util');
 const { can, verifyPassword, DUMMY_HASH, startSession, sessionUser, endSession, hashPassword } = require('./auth');
+const { recordCapture } = require('./capture');
+const { runChecks } = require('./checker');
 
 const MAX_FAILS = 8;
 const LOCK_MINUTES = 15;
@@ -217,27 +219,8 @@ function createApp(ctx) {
     const status = str(req.body && req.body.status, 20) || 'ok';
     if (price === null && status !== 'out_of_stock') return fail(res, 'price_invalid', { field: 'price' });
     const source = str(req.body && req.body.source, 20) || 'manual';
-    const capturedAt = new Date().toISOString();
-    const created = db.transaction(function () {
-      let alert = null;
-      if (price !== null) {
-        db.prepare('INSERT INTO price_history (business_id, watch_id, price, status, source, captured_at) VALUES (?,?,?,?,?,?)')
-          .run(req.user.business_id, watch.id, price, status, source, capturedAt);
-        if (watch.last_price !== null && watch.last_price !== price) {
-          const info = db.prepare('INSERT INTO alerts (business_id, kind, severity, watch_id, params, created_at) VALUES (?,?,?,?,?,?)')
-            .run(req.user.business_id, 'price_change', price < watch.last_price ? 'urgent' : 'info', watch.id,
-              JSON.stringify({ from: watch.last_price, to: price, delta: price - watch.last_price }), capturedAt);
-          alert = { id: info.lastInsertRowid, kind: 'price_change', from: watch.last_price, to: price };
-        }
-      } else if (watch.last_status !== 'out_of_stock') {
-        db.prepare('INSERT INTO alerts (business_id, kind, severity, watch_id, params, created_at) VALUES (?,?,?,?,?,?)')
-          .run(req.user.business_id, 'out_of_stock', 'urgent', watch.id, '{}', capturedAt);
-      }
-      db.prepare('UPDATE watches SET last_price = COALESCE(?, last_price), last_seen_at = ?, last_status = ? WHERE id = ?')
-        .run(price, capturedAt, status, watch.id);
-      return alert;
-    })();
-    res.json({ captured: { price: fromPiastres(price), status: status, at: capturedAt }, alert: created });
+    const result = recordCapture(db, watch, { price: price, status: status, source: source });
+    res.json({ captured: { price: fromPiastres(price), status: status, at: result.at }, alert: result.alert });
   });
 
   app.get('/api/watches/:id/history', requireAuth, function (req, res) {
@@ -389,6 +372,88 @@ function createApp(ctx) {
     }
     db.prepare('UPDATE users SET role = ?, active = ? WHERE id = ?').run(role, active, row.id);
     res.json({ user: { id: row.id, role: role, active: !!active } });
+  });
+
+  // CSV export and a manual check pass ---------------------------------------
+  function csvValue(value) {
+    const text = value === null || value === undefined ? '' : String(value);
+    return /[",\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  }
+
+  function sendCsv(res, filename, header, rows) {
+    const body = [header.join(',')].concat(rows.map(function (row) { return row.map(csvValue).join(','); })).join('\n') + '\n';
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="' + filename + '"');
+    res.send('\ufeff' + body);
+  }
+
+  app.get('/api/export/prices.csv', requireAuth, function (req, res) {
+    const rows = db.prepare(
+      'SELECT p.sku, p.name AS product_name, c.name AS competitor_name, h.price, h.status, h.source, h.captured_at ' +
+      'FROM price_history h JOIN watches w ON w.id = h.watch_id ' +
+      'JOIN products p ON p.id = w.product_id JOIN competitors c ON c.id = w.competitor_id ' +
+      'WHERE h.business_id = ? ORDER BY h.captured_at DESC'
+    ).all(req.user.business_id);
+    sendCsv(res, 'ratepulse-prices.csv',
+      ['sku', 'product', 'competitor', 'price', 'currency', 'status', 'source', 'captured_at'],
+      rows.map(function (row) {
+        return [row.sku, row.product_name, row.competitor_name, fromPiastres(row.price), req.user.currency, row.status, row.source, row.captured_at];
+      }));
+  });
+
+  app.get('/api/watches/:id/history.csv', requireAuth, function (req, res) {
+    const watch = db.prepare(
+      'SELECT w.id, p.name AS product_name, c.name AS competitor_name FROM watches w ' +
+      'JOIN products p ON p.id = w.product_id JOIN competitors c ON c.id = w.competitor_id ' +
+      'WHERE w.id = ? AND w.business_id = ?'
+    ).get(Number(req.params.id), req.user.business_id);
+    if (!watch) return fail(res, 'watch_not_found', {}, 404);
+    const rows = db.prepare('SELECT price, status, source, captured_at FROM price_history WHERE watch_id = ? ORDER BY captured_at DESC')
+      .all(watch.id);
+    sendCsv(res, 'ratepulse-watch-' + watch.id + '.csv',
+      ['product', 'competitor', 'price', 'currency', 'status', 'source', 'captured_at'],
+      rows.map(function (row) {
+        return [watch.product_name, watch.competitor_name, fromPiastres(row.price), req.user.currency, row.status, row.source, row.captured_at];
+      }));
+  });
+
+  // Runs one pass of the checker now. The scheduled pass calls the same function.
+  app.post('/api/checks/run', requirePermission('write'), async function (req, res) {
+    try {
+      const results = await runChecks(db, { limit: 20, currency: req.user.currency });
+      res.json({
+        checked: results.length,
+        changed: results.filter(function (item) { return item.alert; }).length,
+        unreadable: results.filter(function (item) { return item.status === 'unreadable'; }).length,
+        unreachable: results.filter(function (item) { return item.status === 'unreachable'; }).length,
+        results: results,
+      });
+    } catch (error) {
+      return fail(res, 'check_failed', { reason: String(error.message || error) }, 502);
+    }
+  });
+
+  // A sample competitor page, served by this app so the seeded demo can be checked for real. The
+  // price moves a little every day, which is what a watch is meant to notice.
+  app.get('/demo/:site/:sku', function (req, res) {
+    const site = String(req.params.site).replace(/[^a-z0-9-]/gi, '');
+    const sku = String(req.params.sku).replace(/[^a-z0-9-]/gi, '').toUpperCase();
+    const day = Math.floor(Date.now() / 86400000);
+    let seed = 0;
+    for (const character of site + sku) seed = (seed * 31 + character.charCodeAt(0)) % 100003;
+    // The sample page prices off the shop's own price for that SKU, so a rival stays in a believable
+    // band instead of drifting somewhere the shop would never trade.
+    const own = db.prepare('SELECT price FROM products WHERE sku = ? ORDER BY id LIMIT 1').get(sku);
+    const base = own && own.price ? own.price : 20000 + (seed % 80000);
+    const swing = ((day + seed) % 9) - 4;
+    const price = Math.max(1000, Math.round(base * (1 + swing * 0.025)));
+    const amount = (price / 100).toFixed(2);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send('<!doctype html><html><head><meta charset="utf-8">' +
+      '<title>' + sku + ' — ' + site + '</title>' +
+      '<meta itemprop="price" content="' + amount + '" />' +
+      '</head><body><h1>' + sku + '</h1><p>' + site + ' sample competitor page</p>' +
+      '<p class="price">' + amount + ' EGP</p></body></html>');
   });
 
   app.get('/api/health', function (req, res) {

@@ -49,8 +49,8 @@ up over time, is repeatedly held back to the top tier: Price2Spy and Prisync bot
 | MAP violation monitoring | **Leave out** | It matters to brands policing resellers, not to the small shop watching rivals. |
 | Public API and feed integrations | **Leave out for now** | The routes are JSON already, so an API key and a documented surface can come later without a rewrite. |
 | Multi-currency conversion | **Leave out** | The shop prices in one currency. Converting adds a rate source and a rounding rule for no decision the owner makes today. |
-| Hourly or real-time checks | **Deferred** | The capture endpoint takes a price whenever a checker has one, so frequency is a scheduling choice, not a schema change. Daily is the honest default for a small shop. |
-| Excel and PDF exports | **Deferred** | Every report on the dashboard is a query away from a CSV; it comes after the screens are settled. |
+| Hourly or real-time checks | **Build the checker, defer the frequency** | The checker exists and runs on an interval or on demand; the interval is an environment setting, so hourly is a configuration change, not a rewrite. The default stays daily because that is what a small shop needs. |
+| Excel and PDF exports | **CSV built, Excel and PDF left out** | The CSV carries every stored capture and opens in Excel with Arabic intact. A formatted Excel or PDF report is presentation work on top of the same query. |
 
 ## What that means in one line
 

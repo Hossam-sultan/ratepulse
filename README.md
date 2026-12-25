@@ -13,6 +13,13 @@ per-user fee and nothing held back behind a higher tier.
 - **Competitors** as named sources, each with its own site.
 - **Watches**: a product watched at a competitor's page, with the URL kept so a checker knows where to look.
 - **Captures**: every check is stored with its price, status and time. Nothing is overwritten.
+- **The checker**: reads each watched page, pulls the price out of JSON-LD, a meta tag or the visible
+  price, and records it through the same path the interface uses. A page with no readable price is
+  marked unreadable and a page that cannot be reached is marked unreachable, so a failed check never
+  becomes a fake price. Runs on an interval when `RATEPULSE_CHECK_MINUTES` is set, or on demand from
+  the watches screen.
+- **CSV export**: every stored capture, and one watch's history, as a CSV with a UTF-8 mark so Excel
+  opens the Arabic names correctly.
 - **Alerts**: a price change carries the old price, the new price and the size of the move. A rival
   running out of stock raises one alert, not one per check. A repeat of the same price raises nothing.
 - **Dashboard**: products watched, how many you are cheaper than, how many dearer, stock-outs, unread
@@ -48,6 +55,8 @@ Environment:
 | `PORT` | 3000 | HTTP port |
 | `RATEPULSE_DB` | `data/ratepulse.db` | SQLite file |
 | `NODE_ENV` | unset | set to `production` to mark the session cookie Secure |
+| `RATEPULSE_CHECK_MINUTES` | 0 (off) | how often the checker reads the watched pages |
+| `RATEPULSE_BASE_URL` | `http://127.0.0.1:$PORT` | address used for sample pages given as a path |
 
 The seeded shop signs in as `owner@ratepulse.local` / `demo12345` (owner) or
 `manager@ratepulse.local` / `demo12345` (manager). The data is made up sample data.
@@ -80,6 +89,8 @@ src/db.js        schema and connection
 src/auth.js      password hashing, sessions, roles
 src/util.js      money, median, percent
 src/app.js       HTTP routes
+src/capture.js   recording a capture and raising the alert (shared by route and checker)
+src/checker.js   reading a page, extracting the price, the scheduled pass
 src/server.js    entry point
 scripts/seed.js  synthetic shop
 scripts/screenshots.js  renders the real screens to PNGs against a seeded shop

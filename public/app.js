@@ -263,8 +263,11 @@ function watchesScreen() {
   const competitors = (state.data.competitors && state.data.competitors.competitors) || [];
   return (
     '<div class="mb-4 flex items-center justify-between"><h1 class="text-xl font-bold">' + esc(t('watches')) + '</h1>' +
+    '<div class="flex gap-2">' +
+    (can('write') ? '<button id="check-now" class="btn-ghost">' + esc(t('checkNow')) + '</button>' : '') +
+    '<a class="btn-ghost" href="/api/export/prices.csv">' + esc(t('exportCsv')) + '</a>' +
     (can('write') ? '<button class="btn-primary" data-go="#/watches/new">' + esc(t('addWatch')) + '</button>' : '') +
-    '</div>' +
+    '</div></div>' +
     (state.data.showWatchForm
       ? '<form id="watch-form" class="card card-pad mb-4 grid grid-cols-2 gap-3">' +
         '<div><label class="label">' + esc(t('chooseProduct')) + '</label><select class="input" name="product_id">' +
@@ -539,6 +542,18 @@ function bindScreen() {
       await loadAll();
       render();
     } catch (error) { toast(t('failed') + ': ' + error.code); }
+  });
+
+  const checkNow = document.getElementById('check-now');
+  if (checkNow) checkNow.addEventListener('click', async function () {
+    checkNow.disabled = true;
+    try {
+      const result = await api('/checks/run', { method: 'POST' });
+      toast(t('checked') + ': ' + result.checked + ' · ' + t('changed') + ': ' + result.changed);
+      await loadAll();
+      render();
+    } catch (error) { toast(t('failed') + ': ' + error.code); }
+    finally { const again = document.getElementById('check-now'); if (again) again.disabled = false; }
   });
 
   document.querySelectorAll('[data-history]').forEach(function (button) {
